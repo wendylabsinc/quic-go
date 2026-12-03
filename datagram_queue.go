@@ -31,6 +31,9 @@ type datagramQueue struct {
 
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
+	rcvCount uint64 // received DATAGRAM frames, including frames dropped before delivery
+	rcvDrops uint64 // DATAGRAM frames that did not fit in the receive queue
+	rcvPeak  int
 	rcvd     chan struct{} // used to notify Receive that a new datagram was received
 
 	closeErr error
@@ -283,18 +286,29 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	copy(data, f.Data)
 	var queued bool
 	h.rcvMx.Lock()
+	h.rcvCount++
 	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
 		h.rcvQueue = append(h.rcvQueue, data)
+		h.rcvPeak = max(h.rcvPeak, len(h.rcvQueue))
 		queued = true
 		select {
 		case h.rcvd <- struct{}{}:
 		default:
 		}
+	} else {
+		h.rcvDrops++
 	}
 	h.rcvMx.Unlock()
 	if !queued && h.logger.Debug() {
 		h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", len(f.Data))
 	}
+}
+
+// receiveStats returns the lifetime counts and peak queue depth.
+func (h *datagramQueue) receiveStats() (received, dropped uint64, peak int) {
+	h.rcvMx.Lock()
+	defer h.rcvMx.Unlock()
+	return h.rcvCount, h.rcvDrops, h.rcvPeak
 }
 
 // Receive gets a received DATAGRAM frame.

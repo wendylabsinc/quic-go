@@ -86,6 +86,24 @@ func TestDatagramQueueReceive(t *testing.T) {
 	require.Equal(t, []byte("bar"), data)
 }
 
+func TestDatagramQueueReceiveOverflows(t *testing.T) {
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	frame := &wire.DatagramFrame{Data: []byte("data")}
+	for range maxDatagramRcvQueueLen + 3 {
+		queue.HandleDatagramFrame(frame)
+	}
+	for range maxDatagramRcvQueueLen {
+		_, err := queue.Receive(t.Context())
+		require.NoError(t, err)
+	}
+	queue.HandleDatagramFrame(frame)
+
+	received, dropped, peak := queue.receiveStats()
+	require.EqualValues(t, maxDatagramRcvQueueLen+4, received)
+	require.EqualValues(t, 3, dropped)
+	require.Equal(t, maxDatagramRcvQueueLen, peak)
+}
+
 func TestDatagramQueueReceiveBlocking(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		queue := newDatagramQueue(func() {}, utils.DefaultLogger)

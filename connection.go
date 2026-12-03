@@ -829,10 +829,18 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+
+	// DatagramFramesReceived counts parsed DATAGRAM frames, including frames
+	// that were discarded because the receive queue was full.
+	DatagramFramesReceived uint64
+	// DatagramFramesDropped counts DATAGRAM frames discarded by the receive queue.
+	DatagramFramesDropped uint64
+	// DatagramReceiveQueuePeak is the highest number of queued DATAGRAM frames.
+	DatagramReceiveQueuePeak int
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
-	return ConnectionStats{
+	stats := ConnectionStats{
 		MinRTT:        c.rttStats.MinRTT(),
 		LatestRTT:     c.rttStats.LatestRTT(),
 		SmoothedRTT:   c.rttStats.SmoothedRTT(),
@@ -845,6 +853,10 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		BytesLost:       c.connStats.BytesLost.Load(),
 		PacketsLost:     c.connStats.PacketsLost.Load(),
 	}
+	if c.datagramQueue != nil {
+		stats.DatagramFramesReceived, stats.DatagramFramesDropped, stats.DatagramReceiveQueuePeak = c.datagramQueue.receiveStats()
+	}
+	return stats
 }
 
 // Time when the connection should time out
