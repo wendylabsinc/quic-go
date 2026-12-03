@@ -178,3 +178,57 @@ func TestDatagramQueueClose(t *testing.T) {
 		}
 	})
 }
+
+func TestDatagramSendSpaceRespectsBlockingSenders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		conn := testTryDatagramConn(queue, 1500, 1400)
+		for range maxDatagramSendQueueLen {
+			require.NoError(t, conn.TrySendDatagram([]byte("queued")))
+		}
+
+		sent := make(chan error, 1)
+		go func() { sent <- conn.SendDatagram([]byte("blocking")) }()
+		writable := make(chan error, 1)
+		go func() { writable <- conn.WaitForDatagramSendSpace(context.Background()) }()
+		synctest.Wait()
+		require.Empty(t, writable)
+
+		queue.Pop()
+		synctest.Wait()
+		require.NoError(t, <-sent)
+		require.Empty(t, writable)
+		require.ErrorIs(t, conn.TrySendDatagram(nil), ErrDatagramQueueFull)
+
+		queue.Pop()
+		synctest.Wait()
+		require.NoError(t, <-writable)
+		require.NoError(t, conn.TrySendDatagram(nil))
+	})
+}
+
+func TestDatagramSendSpaceReturnsOnCancellationAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		conn := testTryDatagramConn(queue, 1500, 1400)
+		for range maxDatagramSendQueueLen {
+			require.NoError(t, conn.TrySendDatagram(nil))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		canceled := make(chan error, 1)
+		closed := make(chan error, 1)
+		go func() { canceled <- conn.WaitForDatagramSendSpace(ctx) }()
+		go func() { closed <- conn.WaitForDatagramSendSpace(context.Background()) }()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		require.Empty(t, closed)
+
+		queue.CloseWithError(assert.AnError)
+		synctest.Wait()
+		require.ErrorIs(t, <-closed, assert.AnError)
+	})
+}
