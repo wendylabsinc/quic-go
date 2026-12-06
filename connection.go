@@ -3103,6 +3103,13 @@ func (c *Conn) TrySendDatagram(p []byte) error {
 	return c.datagramQueue.TryAdd(p, protocol.ByteCount(c.maxPayloadSizeEstimate.Load()))
 }
 
+// WaitForDatagramSendSpace waits for capacity for TrySendDatagram, closing of
+// the connection, or cancellation of ctx. It neither reserves queue space nor
+// verifies that a specific datagram fits. Another sender can use the space first.
+func (c *Conn) WaitForDatagramSendSpace(ctx context.Context) error {
+	return c.datagramQueue.waitForSendSpace(ctx)
+}
+
 // CurrentMaxDatagramPayloadSize returns a conservative current DATAGRAM body
 // allowance, excluding QUIC and DATAGRAM framing. It returns an error if the
 // handshake is incomplete, the peer has not enabled usable DATAGRAM support,

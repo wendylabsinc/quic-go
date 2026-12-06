@@ -18,15 +18,16 @@ const (
 )
 
 type datagramQueue struct {
-	sendMx        sync.Mutex
-	sendWaiters   int                // blocked Add callers have priority over TryAdd
-	pathLimit     protocol.ByteCount // current path body bound, authoritative at admission
-	sendLimit     protocol.ByteCount // maximum body; negative means no encoding fits
-	sendSupported bool
-	sendEpoch     uint64        // queued and blocked 0-RTT sends cannot cross a rejection
-	sendChanged   chan struct{} // broadcasts capability changes and 0-RTT rejection
-	sendQueue     ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent          chan struct{} // used to notify Add that a datagram was dequeued
+	sendMx           sync.Mutex
+	sendWaiters      int                // blocked Add callers have priority over TryAdd
+	sendSpaceWaiters int                // callers observing availability without a reservation
+	pathLimit        protocol.ByteCount // current path body bound, authoritative at admission
+	sendLimit        protocol.ByteCount // maximum body; negative means no encoding fits
+	sendSupported    bool
+	sendEpoch        uint64        // queued and blocked 0-RTT sends cannot cross a rejection
+	sendChanged      chan struct{} // broadcasts capability changes and 0-RTT rejection
+	sendQueue        ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sent             chan struct{} // used to notify Add that a datagram was dequeued
 
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
@@ -102,6 +103,7 @@ func (h *datagramQueue) add(f *wire.DatagramFrame, epoch uint64) error {
 		if err := h.sendError(len(f.Data), protocol.MaxByteCount, epoch); err != nil {
 			if waiting {
 				h.sendWaiters--
+				h.notifySendSpace()
 			}
 			h.sendMx.Unlock()
 			return err
@@ -120,6 +122,7 @@ func (h *datagramQueue) add(f *wire.DatagramFrame, epoch uint64) error {
 				default:
 				}
 			}
+			h.notifySendSpace()
 			h.sendMx.Unlock()
 			h.hasData()
 			return nil
@@ -160,6 +163,44 @@ func (h *datagramQueue) TryAdd(p []byte, maxPayload protocol.ByteCount) error {
 	h.sendMx.Unlock()
 	h.hasData()
 	return nil
+}
+
+// waitForSendSpace observes readiness for TryAdd without reserving a queue slot.
+func (h *datagramQueue) waitForSendSpace(ctx context.Context) error {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	epoch := h.sendEpoch
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := h.sendError(0, protocol.MaxByteCount, epoch); err != nil {
+			return err
+		}
+		if h.sendWaiters == 0 && h.sendQueue.Len() < maxDatagramSendQueueLen {
+			return nil
+		}
+
+		h.sendSpaceWaiters++
+		changed := h.sendChanged
+		h.sendMx.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-h.closed:
+		case <-changed:
+		}
+		h.sendMx.Lock()
+		h.sendSpaceWaiters--
+	}
+}
+
+// notifySendSpace wakes observers when a TryAdd call can use the queue.
+// The caller holds sendMx.
+func (h *datagramQueue) notifySendSpace() {
+	if h.sendSpaceWaiters > 0 && h.sendWaiters == 0 && h.sendQueue.Len() < maxDatagramSendQueueLen {
+		close(h.sendChanged)
+		h.sendChanged = make(chan struct{})
+	}
 }
 
 // CurrentMaxPayloadSize reports body capacity independently of queue occupancy.
@@ -233,6 +274,7 @@ func (h *datagramQueue) Pop() {
 	case h.sent <- struct{}{}:
 	default:
 	}
+	h.notifySendSpace()
 }
 
 // HandleDatagramFrame handles a received DATAGRAM frame.
